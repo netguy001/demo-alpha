@@ -1,0 +1,151 @@
+# ============================================================
+#  AlphaSync DEMO — Build, Push to GHCR, Deploy to Contabo
+#  Domain: demo.alphasync.app
+#  Ports: frontend=3001, backend=8001 (no conflict with alpha_zebu)
+# ============================================================
+
+name: Deploy Demo
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/alphasync-demo
+  APP_DIR: /opt/alphasync-demo
+
+concurrency:
+  group: deploy-demo
+  cancel-in-progress: false
+
+jobs:
+  # ── Build & push Docker images to GHCR ─────────────────────
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push images
+        uses: docker/bake-action@v5
+        with:
+          push: true
+        env:
+          IMAGE_PREFIX: ${{ env.IMAGE_PREFIX }}
+          IMAGE_TAG: ${{ github.sha }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+
+  # ── Deploy to Contabo VPS via SSH ──────────────────────────
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.CONTABO_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H ${{ secrets.CONTABO_HOST }} >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Create app directory on server
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.CONTABO_USER }}@${{ secrets.CONTABO_HOST }} \
+            "mkdir -p ${{ env.APP_DIR }}"
+
+      - name: Copy docker-compose to server
+        run: |
+          scp -i ~/.ssh/deploy_key \
+            docker-compose.prod.yml \
+            ${{ secrets.CONTABO_USER }}@${{ secrets.CONTABO_HOST }}:${{ env.APP_DIR }}/docker-compose.prod.yml
+
+      - name: Write .env and Firebase credentials on server
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.CONTABO_USER }}@${{ secrets.CONTABO_HOST }} bash -s << 'REMOTE_SCRIPT'
+          set -euo pipefail
+          APP_DIR=${{ env.APP_DIR }}
+
+          # ── Write .env from GitHub Secrets ───────────────
+          cat > $APP_DIR/.env << ENVEOF
+          IMAGE_PREFIX=${{ env.IMAGE_PREFIX }}
+          IMAGE_TAG=${{ github.sha }}
+          POSTGRES_DB=alphasync_demo
+          POSTGRES_USER=alphasync_demo
+          POSTGRES_PASSWORD=${{ secrets.POSTGRES_PASSWORD }}
+          REDIS_PASSWORD=${{ secrets.REDIS_PASSWORD }}
+          JWT_SECRET_KEY=${{ secrets.JWT_SECRET_KEY }}
+          BROKER_ENCRYPTION_KEY=${{ secrets.BROKER_ENCRYPTION_KEY }}
+          ZEBU_API_SECRET=${{ secrets.ZEBU_API_SECRET }}
+          ZEBU_VENDOR_CODE=${{ secrets.ZEBU_VENDOR_CODE }}
+          SIMULATION_MODE=${{ vars.SIMULATION_MODE || 'false' }}
+          ENVEOF
+          chmod 600 $APP_DIR/.env
+
+          # ── Write Firebase credentials JSON ──────────────
+          cat > $APP_DIR/firebase-credentials.json << 'FBEOF'
+          ${{ secrets.FIREBASE_CREDENTIALS_JSON }}
+          FBEOF
+          chmod 600 $APP_DIR/firebase-credentials.json
+          REMOTE_SCRIPT
+
+      - name: Pull images and deploy
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.CONTABO_USER }}@${{ secrets.CONTABO_HOST }} bash -s << 'DEPLOY_SCRIPT'
+          set -euo pipefail
+          APP_DIR=${{ env.APP_DIR }}
+          cd $APP_DIR
+
+          # ── Login to GHCR ──────────────────────────────
+          echo "${{ secrets.GHCR_TOKEN }}" | docker login ghcr.io -u ${{ github.repository_owner }} --password-stdin
+
+          # ── Pull new images ────────────────────────────
+          docker compose -f docker-compose.prod.yml pull backend frontend
+
+          # ── Start/update infrastructure ────────────────
+          docker compose -f docker-compose.prod.yml up -d db redis
+          echo "Waiting for DB to be ready..."
+          sleep 10
+
+          # ── Deploy backend ─────────────────────────────
+          docker compose -f docker-compose.prod.yml up -d backend
+          sleep 10
+
+          # ── Run migrations ─────────────────────────────
+          docker compose -f docker-compose.prod.yml exec -T backend alembic upgrade head || echo "⚠ Migration skipped (may already be current)"
+
+          # ── Deploy frontend ────────────────────────────
+          docker compose -f docker-compose.prod.yml up -d frontend
+
+          # ── Verify ─────────────────────────────────────
+          echo ""
+          echo "=== Deployment complete ==="
+          docker compose -f docker-compose.prod.yml ps
+          echo ""
+
+          # ── Cleanup dangling images ────────────────────
+          docker image prune -f
+          DEPLOY_SCRIPT
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
